@@ -201,3 +201,45 @@ least ±0.01 µg/m³ of read-out jitter, and they can't be used to identify a sa
 - **O5.** `10.66.66.68` is still hardcoded in `misc/*.py`, `alerts.py:519` (`COUNTER_HINT`) and the defaults in `config_loader.py` and `particle_plus.py:46`.
 - **Fix #1 code is uncommitted** (`particle_plus.py`, `features/*`, `misc/dedup_archive.py`, `test_sync_sim.py`, this file). Commit the source only, never `index.html`, `data/*` or the pid file.
 - O2, O8, O10 unchanged.
+
+---
+
+## 2026-12-10: Fix #2 (after Fable and impact review), NOT yet live: needs restarts
+
+### Reviews
+- **Fable verdict: "has blockers".**
+  - New blocker B1, below.
+  - P1 and P4 are safe with changes.
+  - P2 only with a guard.
+  - **P3 rejected** (incremental `live.csv`): a missed append leaves `live.csv` stale, and `alerts.py` reads temp/RH from it with no age check.
+- **Impact review:** same verdicts. The deploy-order risk for P1 is handled by putting the `x = TS` line in the generated data block.
+
+### B1, regression from Fix #1 (found by Fable, verified)
+- `save_to_csv` now writes by the file's header. `env_live.csv` ends in `sync_time`, but snapshots set `snapshot_time`, so the stamp was silently dropped.
+- From 2026-12-10 04:13 every env row has an empty timestamp, and the reader skipped those rows.
+- Temp/RH cards were stuck on 2026-12-07 values (RH 21 %, 73.8 °F).
+- No data lost: each row still has the counter's date and time.
+
+### Changes (code only; nothing running is affected until restart)
+| Change | Where |
+|---|---|
+| B1: snapshot stamp written as `sync_time`. `save_to_csv` warns once per file and key set when it drops fields. The env reader falls back to the counter's date+time when the stamp is empty, so the 2,643 affected rows are read again and need no backfill. | `particle_plus.py` `read_live_snapshot`, `save_to_csv`, env reader |
+| P1: COUNTS/PM traces no longer embed `x`. The data block runs `COUNTS/PM.forEach(t => t.x = TS)`. Unused `CH1_C`/`CH2_PM` removed. | `particle_plus.py`, `features/dashboard/plot_builder.py` (`include_x=`) |
+| P4: the daemon's automatic public `index.html` builds (background push path and the ~65 s offline branch, which held `_modbus_lock`) are skipped when `github.enabled: false`. `--dashboard` still builds. | `particle_plus.py` `mode_sample` |
+| P2: **reverted.** The guard (share `TS` only if identical) never fires: the bulk-batch re-spacing shifted 23 timestamps on 2026-06-21 by about 11 s. | — |
+
+### Verified (offline, scratchpad builds; live files untouched)
+- **Page sizes:** local 56.3 → **21.8 MB** (build 4.8 s); public 8.8 → **2.6 MB**.
+- **Node check:** every COUNTS/PM trace `x === TS`, lengths match.
+- **Cards now current:** 72.5 °F, RH 26 %.
+- **Writer check:** on a copy of `env_live.csv`, the stamp lands in the last column, and the dropped-key warning fires once.
+- **Tests pass:** `test_chart_helpers.js`, `test_location.py`, `test_atomic_write.py`, `features/alerts/test_alerts.py`, `test_sync_sim.py`.
+- `test_local_serve.py` was NOT run: it overwrites the live `index_local.html`.
+
+### Still open
+- P3: alerts should take temp/RH from the newer of `live.csv` and the archive, or from the archive only. After that, `live.csv` could be rebuilt only when needed.
+- Temp/RH thresholds: a user decision. Four sets exist, including the `config_loader` defaults.
+- `local_serve`/`network_serve` serve the whole repo directory, including `alerts_secrets.py`. Serve only the page.
+- Move the auto-erase count re-read to just before the erase (it currently runs before check 6's archive scan).
+- The 23 re-spaced June-21 timestamps: the bulk-batch logic does fire on real data.
+- Log rotation, `git gc`, misc IPs.

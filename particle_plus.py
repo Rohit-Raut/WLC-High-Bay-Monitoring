@@ -498,11 +498,18 @@ def read_live_snapshot(client):
     latch_record(client, 0)
     data = read_latched_record(client)
     if data:
-        data['snapshot_time'] = datetime.now().isoformat()
+        # Host-clock stamp. Stored under 'sync_time' because that is the last
+        # column of env_live.csv's header (legacy name); save_to_csv writes by
+        # the file's header, so a 'snapshot_time' key was silently dropped
+        # (empty timestamps from 2026-12-10, DEBUG_LOG Check #2 B1).
+        data['sync_time'] = datetime.now().isoformat()
     return data
 
 
 # ─── CSV ──────────────────────────────────────────────────────────────────────
+
+_csv_drop_warned = set()   # (filepath, frozenset(keys)) already warned about
+
 
 def save_to_csv(records, filepath):
     if not records:
@@ -515,6 +522,13 @@ def save_to_csv(records, filepath):
         # missing fields are written empty (restval='').
         with open(filepath, newline='') as f:
             fieldnames = next(csv.reader(f))
+        # Keys the header has no column for are dropped (extrasaction='ignore').
+        # Warn once per (file, keys) so a schema mismatch can't hide silently.
+        dropped = frozenset(k for r in records for k in r) - set(fieldnames)
+        if dropped and (filepath, dropped) not in _csv_drop_warned:
+            _csv_drop_warned.add((filepath, dropped))
+            log(f"save_to_csv: {os.path.basename(filepath)} has no column for "
+                f"{sorted(dropped)} — those fields are NOT saved", 'WARN')
     else:
         fieldnames = list(records[0].keys())
     with open(filepath, 'a', newline='') as f:
@@ -814,10 +828,15 @@ def generate_dashboard_html(csv_path, output_path, days=30, env_days=8,
                 if not _row:
                     continue
                 _ts = _row[-1].strip()   # snapshot_time is always last
-                if not _ts:
-                    continue
                 try:
-                    _dt = datetime.fromisoformat(_ts)
+                    if _ts:
+                        _dt = datetime.fromisoformat(_ts)
+                    else:
+                        # host stamp missing (rows of 2026-12-10, B1) → fall
+                        # back to the counter's own date+time (cols 1, 2; these
+                        # sit before the timestamp_valid shift)
+                        _dt = datetime.strptime(f'{_row[1].strip()} {_row[2].strip()}',
+                                                '%Y-%m-%d %H:%M:%S')
                     if live_cutoff is None or _dt >= live_cutoff:
                         _shift = len(_row) - len(_hdr)   # 0 old rows, 1 new rows
                         _tc_raw = _row[_tc_col + _shift] if _tc_col is not None else None
@@ -908,12 +927,14 @@ def generate_dashboard_html(csv_path, output_path, days=30, env_days=8,
         [ch_counts[i] for i in range(1, 7)],
         [f'\u2265{ch_sizes[i]}\u00b5m' for i in range(1, 7)],
         [ch_colors[i-1] for i in range(1, 7)],
+        include_x=False,   # x = TS, re-attached in the page's data block
     ))
     pm_traces_js = json.dumps(build_series_traces(
         _plot_timestamps,
         [ch_pm[i] for i in range(1, 7)],
         [f'PM\u2265{ch_sizes[i]}\u00b5m' for i in range(1, 7)],
         [pm_colors[i-1] for i in range(1, 7)],
+        include_x=False,
     ))
     raw_latest = [
         next((sf(r.get(f'ch{i}_diff_counts')) for r in reversed(recent)
@@ -929,8 +950,6 @@ def generate_dashboard_html(csv_path, output_path, days=30, env_days=8,
         'textposition': 'outside',
         'textfont': {'color': '#475569', 'size': 11},
     }])
-    ch1_counts_js = json.dumps(ch_counts[1])
-    ch2_pm_js     = json.dumps(ch_pm[2])
     ch1_lbl       = ch_sizes.get(1, '0.3')
     ch2_lbl       = ch_sizes.get(2, '0.5')
     # env_live.csv series — PUBLIC page only. Its env chart is built from these
@@ -1858,8 +1877,6 @@ const TS       = {ts_js};
 const COUNTS   = {counts_traces_js};
 const PM       = {pm_traces_js};
 const DIST     = {dist_traces_js};
-const CH1_C    = {ch1_counts_js};
-const CH2_PM   = {ch2_pm_js};
 const LIVE_TS  = {live_ts_js};
 const TEMP_F   = {temp_f_js};
 const RH_VALS  = {rh_js};
@@ -1867,6 +1884,11 @@ const ENV_SENSORS = {env_sensors_js};
 const ISO_LINES = {iso_lines_js};
 const LOC_SPANS = {loc_spans_js};
 const IS_LOCAL  = {is_local_js};
+// Shared x arrays: TS is sent once and attached here, before any chart code
+// runs (was 12 embedded copies ≈ 33 MB on the local page). The chart JS only
+// ever slices these arrays, never mutates them, so sharing is safe.
+COUNTS.forEach(function (t) {{ if (!t.x) t.x = TS; }});
+PM.forEach(function (t) {{ if (!t.x) t.x = TS; }});
 </script>
 <script>
 /* chart_interactions.js — embedded by particle_plus.py::generate_dashboard_html() */
@@ -2050,8 +2072,13 @@ def mode_sample():
             if client is None:
                 _counter_online = False
                 retry_msg = "immediately" if HOLD_TIME_S == 0 else f"in {HOLD_TIME_S}s"
-                log(f"Connection failed — pushing last-known dashboard, retrying {retry_msg}...")
-                mode_dashboard()
+                if GITHUB_ENABLED:
+                    log(f"Connection failed — pushing last-known dashboard, retrying {retry_msg}...")
+                    mode_dashboard()
+                else:
+                    # push off → nothing reads the public index.html, so don't
+                    # rebuild it (this branch runs ~every 65 s, holding the lock)
+                    log(f"Connection failed — retrying {retry_msg}...")
             else:
                 try:
                     _counter_online = True
@@ -2077,8 +2104,12 @@ def mode_sample():
                         # (CSV rebuild, GitHub push) - these run during next sample's counting phase
                         current_time = time.time()
                         time_since_last_push = current_time - last_github_push
-                        should_push = (GITHUB_PUSH_INTERVAL_S == 0 or
-                                       time_since_last_push >= GITHUB_PUSH_INTERVAL_S)
+                        # Push off → skip the public index.html build too:
+                        # nothing reads it (local/network_serve remap / to
+                        # index_local.html). `--dashboard` still builds it.
+                        should_push = GITHUB_ENABLED and (
+                            GITHUB_PUSH_INTERVAL_S == 0 or
+                            time_since_last_push >= GITHUB_PUSH_INTERVAL_S)
 
                         if should_push:
                             last_github_push = current_time
@@ -2091,8 +2122,10 @@ def mode_sample():
 
                         if should_push:
                             log(f"Queued GitHub push to background (will execute during counting)")
-                        else:
+                        elif GITHUB_ENABLED:
                             log(f"Queued CSV rebuild to background (next push in {int(GITHUB_PUSH_INTERVAL_S - time_since_last_push)}s)")
+                        else:
+                            log("Queued CSV rebuild to background (GitHub push disabled)")
 
                 except Exception as e:
                     log(f"Error in sample loop: {e}", 'ERROR')

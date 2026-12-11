@@ -12,7 +12,7 @@ to the Bin dropdown without regenerating the page.
 
 
 def build_series_traces(timestamps, channel_values, names, colors,
-                        width=3, shape='hv'):
+                        width=3, shape='hv', include_x=True):
     """Return one Plotly step-line scatter trace per channel.
 
     timestamps     : list of x values shared by every channel
@@ -21,10 +21,13 @@ def build_series_traces(timestamps, channel_values, names, colors,
     colors         : list of line colors
     width          : line width (default 3)
     shape          : line interpolation ('hv' = step, holds value until next sample)
+    include_x      : False → omit 'x'; the page then attaches the shared TS
+                     array in JS, so the timestamps are embedded once, not per trace
     """
     return [
         {
-            'x': timestamps, 'y': y, 'name': name,
+            **({'x': timestamps} if include_x else {}),
+            'y': y, 'name': name,
             'type': 'scatter', 'mode': 'lines',
             'line': {'color': color, 'width': width, 'shape': shape},
             'showlegend': True,  # Always show in legend even if all values are null
