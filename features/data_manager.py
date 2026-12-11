@@ -63,49 +63,70 @@ def reset_sync_state(state_path):
         json.dump({'last_synced': 0, 'erased': datetime.now().isoformat()}, f)
 
 
+def read_last_row(csv_path, chunk=8192):
+    """
+    Return the LAST data row of a CSV as a dict, without reading the whole file.
+    Returns None if the file is missing or has no data rows.
+
+    The header is ALWAYS taken from line 1 of the file. (The old code guessed the
+    header from the first line of the tail chunk; for any file > 8 KB that line
+    is a partial data row, so every lookup silently returned "empty" — which
+    disabled auto-erase and the stale-data guard. See DEBUG_LOG.md.)
+    Raises OSError / ValueError on a malformed file, so callers can tell
+    "empty" apart from "unreadable".
+    """
+    if not os.path.exists(csv_path):
+        return None
+    with open(csv_path, 'rb') as f:
+        header = f.readline().decode('utf-8', 'replace').strip()
+        data_start = f.tell()                 # byte offset where data rows begin
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        if size <= data_start:                # header only (or empty file)
+            return None
+        # Read backwards in growing chunks until we hold at least one full line
+        # (a single row is ~400 bytes, so the first chunk almost always suffices).
+        while True:
+            start = max(data_start, size - chunk)
+            f.seek(start)
+            lines = f.read().decode('utf-8', 'replace').strip().splitlines()
+            if len(lines) >= 2 or start == data_start:
+                break
+            chunk *= 2
+    if not header or not lines:
+        return None
+    row = next(csv.DictReader([header, lines[-1]]))
+    # csv.DictReader marks a short row with None values and a long row with a
+    # None key — either way the last line is torn (e.g. a half-written append).
+    if None in row or None in row.values():
+        raise ValueError(f"last row of {csv_path} has the wrong number of fields")
+    return row
+
+
 def get_archive_last_timestamp(archive_path):
     """
-    Get the timestamp of the last record in the archive.
-    Returns (record_number, datetime) or (0, None) if archive doesn't exist or is empty.
-    Used for cross-validation with record numbers to prevent duplicate/stale data.
+    Get (record_number, datetime) of the last record in the archive.
+    Returns (0, None) if the archive doesn't exist or has no data rows.
+    Raises ValueError if the archive HAS data but its last row can't be parsed —
+    "unreadable" must never look like "empty", or a sync would start over from
+    record 1 and re-append the whole counter (the bug fixed 2026-12-08).
     """
-    if not os.path.exists(archive_path):
+    row = read_last_row(archive_path)
+    if row is None:
         return (0, None)
-
+    record_num = int(float(row.get('record_number') or 0))
+    # Strictly the COUNTER's date+time — no fallback to sync_time (host clock),
+    # because this value is compared against counter timestamps.
     try:
-        # Read last 8KB of file to get the last record efficiently
-        with open(archive_path, 'rb') as f:
-            f.seek(0, 2)  # Go to end
-            size = f.tell()
-            if size == 0:
-                return (0, None)
-
-            # Read last chunk
-            chunk_size = min(8192, size)
-            f.seek(max(0, size - chunk_size))
-            tail = f.read().decode('utf-8', 'replace').strip().splitlines()
-
-        if len(tail) < 2:  # Need header + at least one data row
-            return (0, None)
-
-        # Parse last row
-        header = tail[0] if not tail[0].startswith('record_number') else None
-        if header is None:
-            # First line is header, use it
-            with open(archive_path, 'r') as f:
-                header = f.readline().strip()
-
-        last_row = tail[-1]
-        reader = csv.DictReader([header, last_row])
-        row = next(reader)
-
-        record_num = int(float(row.get('record_number', 0) or 0))
-        timestamp = _parse_row_ts(row)
-
-        return (record_num, timestamp)
-
-    except Exception:
-        return (0, None)
+        timestamp = datetime.strptime(f"{row.get('date', '').strip()} "
+                                      f"{row.get('time', '').strip()}",
+                                      '%Y-%m-%d %H:%M:%S')
+    except ValueError:
+        timestamp = None
+    if timestamp is None:
+        raise ValueError(f"cannot parse timestamp of last archive row: "
+                         f"{row.get('date')!r} {row.get('time')!r}")
+    return (record_num, timestamp)
 
 
 # ─── TIMESTAMP PARSING ────────────────────────────────────────────────────────

@@ -328,9 +328,11 @@ def wait_for_complete(client):
 # ─── RECORD READING ───────────────────────────────────────────────────────────
 
 def get_record_count(client):
+    """Number of records on the counter, or None if the read failed.
+    (None, not 0: a failed read must never look like an empty counter.)"""
     r = client.read_holding_registers(address=8000, count=2)
     if r.isError():
-        return 0
+        return None
     return decode_u32(r.registers)
 
 def latch_record(client, record_number):
@@ -427,6 +429,70 @@ def read_latched_record(client):
 
     return data
 
+def read_record_timestamp(client, index):
+    """
+    Latch record `index` and read ONLY its date/time (3 register reads instead of
+    ~45), returning a datetime or None. Used to probe the counter cheaply.
+    """
+    latch_record(client, index)
+    r = client.read_holding_registers(address=9000, count=2)
+    # reg 9000 echoes the latched record number; if it isn't `index` the latch
+    # hasn't taken effect yet and we'd be reading the PREVIOUS record's time.
+    if r.isError() or decode_i32(r.registers) != index:
+        return None
+    rd = client.read_holding_registers(address=9002, count=11)
+    rt = client.read_holding_registers(address=9013, count=9)
+    if rd.isError() or rt.isError():
+        return None
+    try:
+        return datetime.strptime(f"{decode_string(rd.registers).strip()} "
+                                 f"{decode_string(rt.registers).strip()}",
+                                 '%Y-%m-%d %H:%M:%S')
+    except ValueError:
+        return None
+
+
+def find_first_new_record(client, total, last_ts, hint=None):
+    """
+    Return (index, via_fast_path): the counter index of the first record NEWER
+    than `last_ts` (total + 1 if there is none), or (None, False) if the
+    counter can't be read. via_fast_path=True means continuity was proven
+    directly (record `hint` IS the archive's newest sample).
+
+    Why not just "last_synced + 1"? Record numbers are positions, not IDs. Once
+    the counter holds 45,000 records it becomes a rotating buffer: every ~29
+    samples it drops its oldest 29 and every record's index shifts down. The
+    timestamp is the only stable identity, so we search by time:
+
+      1. fast path — if record `hint` (the index we stopped at last time) still
+         carries `last_ts`, nothing rotated: answer is hint + 1   (1 read)
+      2. otherwise binary search: the counter stores records oldest → newest,
+         so "timestamp > last_ts" is False…False True…True along the index;
+         find the first True                                      (~16 reads)
+
+    This also covers a genuine erase (record 1 is already newer → returns 1).
+    """
+    if total <= 0:
+        return total + 1, False
+    if hint is not None and 1 <= hint <= total:
+        ts = read_record_timestamp(client, hint)
+        if ts is not None and ts == last_ts:
+            return hint + 1, True
+
+    lo, hi = 1, total + 1          # invariant: answer is in [lo, hi]
+    while lo < hi:
+        mid = (lo + hi) // 2
+        ts = read_record_timestamp(client, mid)
+        if ts is None:
+            log(f"find_first_new_record: cannot read timestamp of record {mid}", 'ERROR')
+            return None, False
+        if ts > last_ts:
+            hi = mid               # mid is new → answer is mid or earlier
+        else:
+            lo = mid + 1           # mid is old → answer is after mid
+    return lo, False
+
+
 def read_live_snapshot(client):
     """Latch current live data (record 0) and return it"""
     latch_record(client, 0)
@@ -442,9 +508,18 @@ def save_to_csv(records, filepath):
     if not records:
         log("No records to save")
         return False
-    file_exists = os.path.exists(filepath)
+    file_exists = os.path.exists(filepath) and os.path.getsize(filepath) > 0
+    if file_exists:
+        # Use the FILE's header as the column order, so a record with a missing
+        # field (e.g. a failed status-register read) can never shift columns;
+        # missing fields are written empty (restval='').
+        with open(filepath, newline='') as f:
+            fieldnames = next(csv.reader(f))
+    else:
+        fieldnames = list(records[0].keys())
     with open(filepath, 'a', newline='') as f:
-        writer = csv.DictWriter(f, fieldnames=records[0].keys())
+        writer = csv.DictWriter(f, fieldnames=fieldnames, restval='',
+                                extrasaction='ignore')
         if not file_exists:
             writer.writeheader()
         writer.writerows(records)
@@ -456,12 +531,17 @@ def erase_counter(client):
     client.write_registers(address=8004, values=[0x9559])
     time.sleep(3)
     remaining = get_record_count(client)
-    log(f"Records remaining: {remaining}")
-    if remaining == 0:
-        from features.data_manager import reset_sync_state
-        reset_sync_state(COUNTER_STATE)
-        log("Sync state reset to 0 after erase")
-    return remaining == 0
+    # The count register LAGS the erase by more than a few seconds: every
+    # logged erase read back its pre-erase count (e.g. 2026-09-01: "41890
+    # remaining", yet an hour later the counter held 37 records starting with
+    # the very next sample). So this number can't confirm or refute the erase.
+    # The next sync confirms it — the timestamp search finds new data at
+    # record 1. DO NOT re-issue an erase by hand because of this line.
+    log(f"Erase command sent. Count read back: {remaining} "
+        f"(this register lags; the next sync confirms the erase)")
+    from features.data_manager import reset_sync_state
+    reset_sync_state(COUNTER_STATE)   # only the fast-path hint; harmless if wrong
+    return True
 
 
 # ─── GITHUB PAGES DASHBOARD ───────────────────────────────────────────────────
@@ -2040,55 +2120,49 @@ def mode_sync(client=None):
     try:
         sync_counter_clock(client)   # set RTC so new records get real timestamps
         total = get_record_count(client)
+        if total is None:
+            log("Cannot read record count — skipping this sync", 'ERROR')
+            return False
         log(f"Records on counter: {total}")
 
-        # ── determine last synced record with cross-validation ────────────────
-        # Prefer counter_state.json (written after every sync + after every erase).
-        # Fall back to scanning the archive CSV only on first run before state file exists.
-        # CRITICAL: Cross-validate record numbers with timestamps to prevent:
-        #   1. Duplicate data if state file is corrupted
-        #   2. Stale data if counter was manually reset but state wasn't
+        # ── find where the new data starts — by TIMESTAMP, not record number ──
+        # Record numbers are buffer positions: after an erase they restart at 1,
+        # and once the counter is full (45,000) they shift down every ~29
+        # samples. The old "last_synced > total ⇒ counter was reset" rule
+        # mistook every shift for an erase and re-appended all ~45k records
+        # (~5×/day from 2026-11-09 to 2026-12-07; see DEBUG_LOG.md). The archive's
+        # newest timestamp is the one stable reference, so search for it.
         from features.data_manager import (get_last_synced, set_last_synced,
-                                            rebuild_live_csv, get_archive_last_timestamp)
+                                            get_archive_last_timestamp)
 
-        # Get last synced record number from state file
-        if os.path.exists(COUNTER_STATE):
-            last_saved = get_last_synced(COUNTER_STATE)
+        try:
+            _, archive_last_ts = get_archive_last_timestamp(ARCHIVE_CSV)
+        except (OSError, ValueError) as e:
+            # Fail CLOSED: an unreadable archive must never be treated as an
+            # empty one (that is what caused the full re-syncs).
+            log(f"Cannot read archive tail ({e}) — refusing to sync", 'ERROR')
+            return False
+
+        via_fast_path = False
+        if archive_last_ts is None:          # no archive yet → first ever sync
+            start = 1
         else:
-            last_saved = 0
-            if os.path.exists(ARCHIVE_CSV):
-                with open(ARCHIVE_CSV, 'r') as f:
-                    for row in csv.DictReader(f):
-                        try:
-                            n = int(float(row.get('record_number', 0) or 0))
-                            if n > last_saved:
-                                last_saved = n
-                        except (ValueError, TypeError):
-                            pass
+            hint = get_last_synced(COUNTER_STATE) if os.path.exists(COUNTER_STATE) else None
+            start, via_fast_path = find_first_new_record(client, total,
+                                                         archive_last_ts, hint=hint)
+            if start is None:
+                return False                 # counter read failed; retry next cycle
+            if hint is not None and start != hint + 1:
+                log(f"Counter indices shifted (rotating buffer or erase): "
+                    f"last synced index {hint}, new data starts at {start}")
 
-        # Cross-validate: get timestamp of last archived record
-        archive_last_rec, archive_last_ts = get_archive_last_timestamp(ARCHIVE_CSV)
-
-        # Safety check: If archive says it has more records than state file claims,
-        # trust the archive (state file might be corrupted/stale)
-        if archive_last_rec > last_saved:
-            log(f"Sync state mismatch detected: state says {last_saved}, "
-                f"archive has record {archive_last_rec}. Using archive value.", 'WARN')
-            last_saved = archive_last_rec
-
-        # ── detect counter erase / reset ─────────────────────────────────────
-        # If the counter has fewer records than our last synced number, the counter
-        # was erased and its record numbers restarted from 1.  Reset to sync from 1.
-        if last_saved > total:
-            log(f"Counter reset detected: last_synced={last_saved} but counter_total={total}. "
-                f"Restarting sync from record 1.", 'WARN')
-            last_saved = 0
-
-        if last_saved >= total:
-            log(f"Already up to date (synced to record {last_saved}, counter has {total})")
+        if start > total:
+            log(f"Already up to date (counter has {total}, newest archived "
+                f"{archive_last_ts:%Y-%m-%d %H:%M:%S})")
+            set_last_synced(COUNTER_STATE, total)   # keep the fast-path hint current
             return True
 
-        start = last_saved + 1
+        last_saved = start - 1
         n_new = total - last_saved
         log(f"New records to sync: {n_new}  (records {start}–{total})")
 
@@ -2096,76 +2170,119 @@ def mode_sync(client=None):
             log("Below sync threshold, skipping")
             return True
 
-        records = []
-        failed  = []
+        def _rec_ts(rec):
+            try:
+                return datetime.strptime(f"{rec.get('date','').strip()} "
+                                         f"{rec.get('time','').strip()}",
+                                         '%Y-%m-%d %H:%M:%S')
+            except ValueError:
+                return None
 
+        # ── read records start..total, STOPPING at the first failure ─────────
+        # The archive's newest timestamp is the only sync state, so the archive
+        # must never contain a hole: if record k fails and k+1.. were saved, the
+        # next sync would start after them and k would never be retried (and
+        # could then be erased). So keep only the unbroken prefix; the next
+        # cycle resumes exactly at k.
+        records = []
+        failed_at = None
         for i in range(start, total + 1):
             try:
                 latch_record(client, i)
                 data = read_latched_record(client)
-                if data:
-                    data['sync_time'] = datetime.now().isoformat()
-                    records.append(data)
-                    _ts_ok = data.get('timestamp_valid', None)
-                    log(f"  [{i:4d}/{total}] (new {i-last_saved}/{n_new}) "
-                        f"Date: {data.get('date','') or '(empty)'}  "
-                        f"Time: {data.get('time','') or '(empty)'}  "
-                        f"ts_valid={_ts_ok}  "
-                        f"temp={data.get('temp_C','?')}C  "
-                        f"RH={data.get('RH_pct','?')}%  "
-                        f"ch1={data.get('ch1_diff_m3','?')}/m³")
-                else:
-                    failed.append(i)
             except Exception as e:
                 log(f"  [{i:4d}/{total}] Error: {e}", 'ERROR')
-                failed.append(i)
+                data = None
+            # a record counts as read only if it is the one we asked for and
+            # carries a parseable timestamp
+            if (not data or data.get('record_number') != i
+                    or _rec_ts(data) is None):
+                failed_at = i
+                break
+            data['sync_time'] = datetime.now().isoformat()
+            records.append(data)
+            log(f"  [{i:4d}/{total}] (new {i-last_saved}/{n_new}) "
+                f"Date: {data.get('date','')}  Time: {data.get('time','')}  "
+                f"ts_valid={data.get('timestamp_valid', None)}  "
+                f"temp={data.get('temp_C','?')}C  "
+                f"RH={data.get('RH_pct','?')}%  "
+                f"ch1={data.get('ch1_diff_m3','?')}/m³")
 
-        # ── validate timestamps before saving ────────────────────────────────
-        # Detect if new data is older than archive (stale counter data)
-        if archive_last_ts and records:
-            # Parse timestamp from first new record
-            first_new = records[0]
-            new_ts = None
-            d = first_new.get('date', '').strip()
-            t = first_new.get('time', '').strip()
-            if d and t:
-                try:
-                    from datetime import datetime as dt_parse
-                    new_ts = dt_parse.strptime(f"{d} {t}", '%Y-%m-%d %H:%M:%S')
-                except ValueError:
-                    pass
+        if failed_at is not None:
+            log(f"Read failed at record {failed_at} — saving the {len(records)} "
+                f"records before it; the rest are retried next cycle", 'WARN')
+        if not records:
+            return False
 
-            # If we can parse timestamps, verify new data is newer than archive
-            if new_ts and new_ts < archive_last_ts:
-                log(f"CRITICAL: New data timestamp ({d} {t}) is OLDER than archive "
-                    f"last timestamp ({archive_last_ts.strftime('%Y-%m-%d %H:%M:%S')})", 'ERROR')
-                log(f"This suggests counter has stale data or was manually reset.", 'ERROR')
-                log(f"Refusing to save {len(records)} stale records to prevent data corruption.", 'ERROR')
-                log(f"Recommended action: Erase counter manually with misc/force_erase.py", 'ERROR')
+        # ── continuity check: did the indices shift while we worked? ─────────
+        # Re-read by IDENTITY, not by count: record `start` must still be the
+        # first sample we saved, and record `start-1` must still be the
+        # archive's newest sample. A rotation (or anything else that moved the
+        # indices) during the search or the read loop breaks one of these, and
+        # the batch is discarded instead of saved with a gap.
+        first_ts = _rec_ts(records[0])
+        if read_record_timestamp(client, start) != first_ts:
+            log(f"Counter indices shifted during read — discarding batch of "
+                f"{len(records)}, will re-locate next cycle", 'WARN')
+            return False
+        if start > 1 and archive_last_ts is not None:
+            prev_ts = read_record_timestamp(client, start - 1)
+            if prev_ts != archive_last_ts:
+                log(f"Continuity check failed: record {start-1} is {prev_ts}, "
+                    f"archive newest is {archive_last_ts} — refusing to save "
+                    f"(would leave a gap). Check the counter clock.", 'ERROR')
                 return False
+
+        # Binary-search starts are > archive newest by construction; re-check.
+        # (Skipped for the fast path: there continuity was proven directly, and
+        # an equal timestamp is a real second sample — e.g. the 2026-11-01 DST
+        # step produced two samples at 02:00:30.)
+        if (not via_fast_path and archive_last_ts is not None
+                and first_ts <= archive_last_ts):
+            log(f"First record to save ({first_ts}) is not newer than the archive "
+                f"({archive_last_ts}) — refusing to save to avoid duplicates", 'ERROR')
+            return False
+
+        # Warn (don't block) if time runs backwards — the counter clock is set
+        # from local time, so a DST fall-back steps it back an hour.
+        stamps = [first_ts] + [_rec_ts(r) for r in records[1:]]
+        if archive_last_ts is not None and start > 1:
+            stamps.insert(0, archive_last_ts)
+        backwards = sum(1 for a, b in zip(stamps, stamps[1:]) if b < a)
+        if backwards:
+            log(f"{backwards} backward time step(s) — check the counter clock "
+                f"(DST change?). Records saved as read.", 'WARN')
 
         # ── save to archive (never trimmed) ──────────────────────────────────
         saved = save_to_csv(records, ARCHIVE_CSV)
-
-        if failed:
-            log(f"WARNING: {len(failed)} failed — NOT erasing", 'WARN')
+        if not saved:
             return False
+        last_index = start + len(records) - 1
+        set_last_synced(COUNTER_STATE, last_index)    # fast-path hint for next time
 
-        # ── update sync state ─────────────────────────────────────────────────
-        # (live.csv rebuild moved to background thread to minimize overhead)
-        if saved:
-            set_last_synced(COUNTER_STATE, total)
+        if failed_at is not None:
+            log("Not erasing: this sync was incomplete", 'WARN')
+            return False
 
         # ── auto-erase counter above TRIM_CAP ─────────────────────────────────
         # Erase only after features/auto_erase.py independently verifies that
         # every counter record is present in the permanent archive.
-        if saved:
+        if ARCHIVE_DIR != PROJECT_DATA_DIR:
+            # /project wasn't available at start-up, so we're writing to the
+            # repo-local fallback archive. Keep syncing, but never erase the
+            # counter on the strength of a fallback copy.
+            log(f"Archive is the fallback {ARCHIVE_CSV} (project dir "
+                f"{PROJECT_DATA_DIR} unavailable at start-up) — auto-erase "
+                f"disabled; restart once /project is mounted", 'ERROR')
+        else:
             from features.auto_erase import verified_auto_erase
-            verified_auto_erase(client, total,
+            verified_auto_erase(client, last_index,
                                 archive_csv=ARCHIVE_CSV,
                                 state_path=COUNTER_STATE,
                                 cap=TRIM_CAP, erase_fn=erase_counter,
-                                log=log, force=ERASE_AFTER_SYNC)
+                                log=log, force=ERASE_AFTER_SYNC,
+                                count_fn=get_record_count,
+                                record_ts_fn=read_record_timestamp)
 
         return True
 
@@ -2289,6 +2406,8 @@ def mode_all():
         if _cl:
             _baseline = get_record_count(_cl)
             _cl.close()
+            if _baseline is None:
+                raise RuntimeError("record count read failed")
             with open(SESSION_FILE, 'w') as _sf:
                 _sf.write(str(_baseline))
             log(f"Session baseline: {_baseline} pre-existing counter records (excluded from charts)")

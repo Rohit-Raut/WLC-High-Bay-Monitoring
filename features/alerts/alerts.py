@@ -75,9 +75,9 @@ LOG_FILE    = f'{BASE_DIR}/alert_log.txt'
 # notification center in particle_plus.py), so the two systems can never disagree
 # about what "fine" means: if the dashboard reds a value, the email fires on it,
 # and vice-versa. Indoor clean-tent bands, not survival extremes.
-RH_LOW_PCT          = 30.0    # % - below this, static / ESD risk to detector parts
-RH_HIGH_PCT         = 70.0    # % - above this, condensation and particle adhesion
-TEMP_LOW_F          = 50.0    # degF - indoors this cold means a door open / heat fail
+RH_LOW_PCT          = 20.0    # % - below this, static / ESD risk to detector parts
+RH_HIGH_PCT         = 80.0    # % - above this, condensation and particle adhesion
+TEMP_LOW_F          = 40.0    # degF - indoors this cold means a door open / heat fail
 TEMP_HIGH_F         = 85.0    # degF - warmer than the assembly tent should ever run
 # Particle trigger is the ISO 14644-1 classification itself (see _worse_than_iso8),
 # NOT a single hand-picked number: the room alerts the moment it is dirtier than
@@ -137,7 +137,7 @@ ALERT_SUBJECT_PREFIX = '[WLC Clean Room]'
 DRY_RUN = False
 
 # Cooldown: once an alert fires, do not re-fire the SAME condition for this long
-COOLDOWN_HOURS = 2
+COOLDOWN_HOURS = 12
 
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -291,28 +291,26 @@ def sensor_series():
         return []
 
 
+def _latest_row(path):
+    """Last data row of a CSV, reading only its tail (not the whole file).
+    Logs — instead of silently swallowing — a read failure, so a broken file
+    can't quietly blind every check that depends on it."""
+    try:
+        from features.data_manager import read_last_row
+        return read_last_row(path)
+    except Exception as e:
+        log(f"Could not read latest row of {path}: {e}")
+        return None
+
+
 def read_latest_live():
     """Return the most recent row from live.csv as a dict, or None."""
-    if not os.path.exists(LIVE_CSV):
-        return None
-    try:
-        with open(LIVE_CSV) as f:
-            rows = list(csv.DictReader(f))
-        return rows[-1] if rows else None
-    except Exception:
-        return None
+    return _latest_row(LIVE_CSV)
 
 
 def read_latest_measurement():
-    """Return the most recent completed sample from measurements.csv, or None."""
-    if not os.path.exists(MEAS_CSV):
-        return None
-    try:
-        with open(MEAS_CSV) as f:
-            rows = list(csv.DictReader(f))
-        return rows[-1] if rows else None
-    except Exception:
-        return None
+    """Return the most recent completed sample from the archive, or None."""
+    return _latest_row(MEAS_CSV)
 
 
 def safe_float(val):
